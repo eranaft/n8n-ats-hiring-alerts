@@ -1,0 +1,350 @@
+{
+  "name": "ATS sales and hiring alerts (Greenhouse, Lever, Ashby, Workable)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggersAtDay": [
+                1
+              ],
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "2a2844c4-d00e-4805-baac-af427917b760",
+      "name": "Every Monday 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Edit this block. Everything else in the workflow reads from here.\nconst config = {\n  // ats: greenhouse | lever | ashby | workable\n  companies: [\n    { ats: 'greenhouse', slug: 'anthropic' },\n    { ats: 'lever', slug: 'spotify' },\n    { ats: 'ashby', slug: 'linear' },\n    { ats: 'workable', slug: 'huggingface' },\n  ],\n  departmentKeywords: [\n    'sales', 'account executive', 'sdr', 'bdr',\n    'revops', 'revenue operations', 'customer success',\n  ],\n  lookbackDays: 7,\n  slackWebhookUrl: 'https://hooks.slack.com/services/XXX/YYY/ZZZ',\n};\nreturn [{ json: config }];\n"
+      },
+      "id": "1ffa7e73-7d51-4ac2-ad77-4b2d5614949a",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per company, with the public endpoint URL for its ATS.\nconst cfg = $input.first().json;\nconst out = [];\nfor (const c of cfg.companies || []) {\n  const ats = String(c.ats || '').toLowerCase().trim();\n  const slug = encodeURIComponent(String(c.slug || '').trim());\n  if (!ats || !slug) continue;\n  let url = null;\n  if (ats === 'greenhouse') url = `https://boards-api.greenhouse.io/v1/boards/${slug}/jobs?content=true`;\n  else if (ats === 'lever') url = `https://api.lever.co/v0/postings/${slug}?mode=json`;\n  else if (ats === 'ashby') url = `https://api.ashbyhq.com/posting-api/job-board/${slug}`;\n  else if (ats === 'workable') url = `https://apply.workable.com/api/v1/widget/accounts/${slug}`;\n  if (!url) continue; // unknown ATS name, skipped\n  out.push({ json: { ats, slug: c.slug, company: c.slug, url } });\n}\nreturn out;\n"
+      },
+      "id": "dc10b61f-fc0f-4ce2-8031-f37e4d5d8780",
+      "name": "Build Requests",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "n8n-ats-alerts/1.0"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "id": "4893ba86-c07e-40ab-b6e4-e686a6e3eb3f",
+      "name": "Fetch Jobs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Maps each ATS response to one common shape and flags keyword / recency matches.\nconst cfg = $('Config').first().json;\nconst reqs = $('Build Requests').all();\nconst responses = $input.all();\n\nconst keywords = (cfg.departmentKeywords || []).map(k => String(k).toLowerCase().trim()).filter(Boolean);\nconst escape = s => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\nconst patterns = keywords.map(k => new RegExp('(^|[^a-z0-9])' + escape(k) + '([^a-z0-9]|$)', 'i'));\nconst cutoff = Date.now() - (Number(cfg.lookbackDays) || 7) * 24 * 3600 * 1000;\n\nconst str = v => (v === undefined || v === null) ? '' : String(v).trim();\nconst toIso = v => {\n  if (v === undefined || v === null || v === '') return null;\n  const d = new Date(typeof v === 'string' && /^\\d+$/.test(v) ? Number(v) : v);\n  return isNaN(d.getTime()) ? null : d.toISOString();\n};\n\nconst parseBody = raw => {\n  if (!raw) return null;\n  let body = raw.data !== undefined ? raw.data : raw;\n  if (typeof body === 'string') {\n    try { body = JSON.parse(body); } catch (e) { return null; }\n  }\n  return body;\n};\n\nconst jobs = [];\nresponses.forEach((item, i) => {\n  const meta = (reqs[i] && reqs[i].json) || {};\n  const raw = item.json || {};\n  if (raw.error) return; // failed request, skip this company\n  const body = parseBody(raw);\n  if (!body) return;\n  const base = { company: meta.company, ats: meta.ats };\n  let list = [];\n  try {\n    if (meta.ats === 'greenhouse') {\n      list = (body.jobs || []).map(j => ({\n        title: str(j.title),\n        department: str(j.departments && j.departments[0] && j.departments[0].name),\n        location: str(j.location && j.location.name),\n        url: str(j.absolute_url),\n        published_at: toIso(j.first_published || j.updated_at),\n      }));\n    } else if (meta.ats === 'lever') {\n      const arr = Array.isArray(body) ? body : [];\n      list = arr.map(j => ({\n        title: str(j.text),\n        department: str(j.categories && (j.categories.team || j.categories.department)),\n        location: str(j.categories && j.categories.location),\n        url: str(j.hostedUrl),\n        published_at: toIso(j.createdAt),\n      }));\n    } else if (meta.ats === 'ashby') {\n      list = (body.jobs || []).filter(j => j.isListed !== false).map(j => ({\n        title: str(j.title),\n        department: str(j.department || j.team),\n        location: str(typeof j.location === 'string' ? j.location : (j.location && j.location.name)),\n        url: str(j.jobUrl),\n        published_at: toIso(j.publishedAt),\n      }));\n    } else if (meta.ats === 'workable') {\n      list = (body.jobs || []).map(j => ({\n        title: str(j.title),\n        department: str(j.department),\n        location: [j.city, j.state, j.country].map(str).filter(Boolean).join(', '),\n        url: str(j.url || j.shortlink),\n        published_at: toIso(j.published_on || j.created_at),\n      }));\n    }\n  } catch (e) {\n    return;\n  }\n  for (const j of list) {\n    if (!j.title) continue;\n    const hay = j.title + ' | ' + j.department;\n    const keywordMatch = patterns.some(p => p.test(hay));\n    const recent = j.published_at ? new Date(j.published_at).getTime() >= cutoff : false;\n    jobs.push({ json: { ...base, ...j, keywordMatch, recent } });\n  }\n});\nreturn jobs;\n"
+      },
+      "id": "fb962887-a67f-4441-82b6-f9c1e85e8d28",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "31be5bec-67a7-4d34-b721-a90321046f36",
+              "leftValue": "={{ $json.keywordMatch && $json.recent }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "09ae1df0-0b5b-44e8-b508-aa03bb87b46c",
+      "name": "Keyword and date match",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group matching jobs by company and build one Slack message.\nconst jobs = $input.all().map(i => i.json);\nconst cfg = $('Config').first().json;\nconst groups = {};\nfor (const j of jobs) {\n  (groups[j.company] = groups[j.company] || []).push(j);\n}\nconst names = Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length);\nconst lines = [`*New sales and GTM roles in the last ${cfg.lookbackDays} days: ${jobs.length} across ${names.length} companies*`];\nfor (const name of names) {\n  const list = groups[name].sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)));\n  lines.push('');\n  lines.push(`*${name}* (${list.length}, ${list[0].ats})`);\n  for (const j of list.slice(0, 5)) {\n    const loc = j.location ? ` - ${j.location}` : '';\n    lines.push(`- <${j.url}|${j.title.replace(/[<>|]/g, '')}>${loc}`);\n  }\n  if (list.length > 5) lines.push(`- and ${list.length - 5} more`);\n}\nreturn [{ json: { text: lines.join('\\n'), total: jobs.length, companies: names.length } }];\n"
+      },
+      "id": "cdcf5f67-3091-43bb-a487-5dd83e0981d8",
+      "name": "Summarize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.slackWebhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.text }) }}",
+        "options": {}
+      },
+      "id": "1a6798e4-accd-405a-826b-3c8928549475",
+      "name": "Send to Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "company": "={{ $json.company }}",
+            "ats": "={{ $json.ats }}",
+            "title": "={{ $json.title }}",
+            "department": "={{ $json.department }}",
+            "location": "={{ $json.location }}",
+            "url": "={{ $json.url }}",
+            "published_at": "={{ $json.published_at }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "90a8e83f-67fa-4615-a157-5881d9a872ac",
+      "name": "Append to Google Sheets (optional)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1440,
+        420
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "content": "## Setup (3 minutes)\n1. Open the **Config** node and edit the company list. Each entry is `{ ats, slug }`.\n2. Paste your Slack Incoming Webhook URL into `slackWebhookUrl` in the same node.\n3. Click Execute Workflow once to test, then activate it.\n\nNo credentials are needed. The four ATS endpoints are public. If nothing matches in the lookback window, no Slack message is sent.\n\nThe Google Sheets node is disabled. Enable it and add a Google credential if you want a log of every match.",
+        "height": 200,
+        "width": 700,
+        "color": 4
+      },
+      "id": "1ebfdbc0-217e-4eea-94de-484908d5950c",
+      "name": "Note: Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "content": "Config -> one request per company -> Normalize maps Greenhouse, Lever, Ashby and Workable to one shape -> filter by keyword and date -> group per company -> Slack.\n\nA company that fails to load (wrong slug, rate limit) is skipped and the rest still run.",
+        "height": 200,
+        "width": 560,
+        "color": 7
+      },
+      "id": "d5e03d22-321a-4e94-a096-bc2ed8cceffa",
+      "name": "Note: How it works",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        700,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Optional: replace the 4 fetch steps with one call to the ats-jobs-scraper Apify Actor\nThe Actor is made by the author of this workflow and is paid (see README). This workflow works fully without it.\n\nPOST https://api.apify.com/v2/acts/sequined_lacework~ats-jobs-scraper/run-sync-get-dataset-items?token=YOUR_APIFY_TOKEN\n\nBody:\n```\n{\"companySlugs\":[\"greenhouse:anthropic\",\"lever:spotify\"],\"departments\":[\"Sales\"],\"includeDescriptionMarkdown\":false}\n```",
+        "height": 260,
+        "width": 760,
+        "color": 6
+      },
+      "id": "10b905bb-99e3-402a-aa44-7050deab340d",
+      "name": "Note: Optional Apify Actor",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        660,
+        520
+      ]
+    }
+  ],
+  "connections": {
+    "Every Monday 08:00": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Build Requests",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Requests": {
+      "main": [
+        [
+          {
+            "node": "Fetch Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Jobs": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "Keyword and date match",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keyword and date match": {
+      "main": [
+        [
+          {
+            "node": "Summarize",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Append to Google Sheets (optional)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize": {
+      "main": [
+        [
+          {
+            "node": "Send to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "tags": []
+}
